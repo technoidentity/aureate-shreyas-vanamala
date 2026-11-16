@@ -25,9 +25,11 @@ mkdir -p /tmp/rust-collections
 
 ### 1. Linked list — `linked_list.rs`
 
-Demonstrates linked nodes using:
+Demonstrates a linked list with front insertion using:
 
 - `Option<Box<Node>>` for optional, owned links.
+- `LinkedList::new()` to create an empty list.
+- `push(value)` to insert at the front, using `Option::take()` to transfer the old head into the new node.
 - References for traversal.
 - `as_deref()` to borrow the next node.
 
@@ -40,16 +42,17 @@ rustc --edition=2024 Rust_practice/Collections/linked_list.rs \
 /tmp/rust-collections/linked_list
 ```
 
-Current output:
+Expected output after pushing `10`, `20`, then `30`:
 
 ```text
-10
-20
 30
+20
+10
 ```
 
-The current program manually connects nodes. A reusable list type and
-`push` operation remain follow-up work.
+Each push becomes the new head and retains the existing nodes. Traversal borrows
+the nodes without consuming the list. The three unit tests check an empty list,
+the first push, and repeated pushes preserving all nodes in front-insertion order.
 
 ### 2. Merge sort — `merge_sort.rs`
 
@@ -210,7 +213,7 @@ Run:
 
 The current minigrep file contains two unit tests.
 
-Use the same pattern when tests are added to other files:
+Run the linked-list unit tests:
 
 ```bash
 rustc --edition=2024 --test Rust_practice/Collections/linked_list.rs \

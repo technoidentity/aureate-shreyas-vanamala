@@ -1,7 +1,6 @@
-use std::{
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use sqlx::postgres::PgPoolOptions;
+
+use std::time::Duration;
 
 use axum::{
     Router,
@@ -9,7 +8,7 @@ use axum::{
     extract::{Path, Query, State},
     http::{HeaderName, Request, StatusCode},
     response::Json,
-    routing::{delete, get, patch},
+    routing::{delete, get, patch, put},
 };
 use tower_http::{
     request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
@@ -20,12 +19,12 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 #[derive(serde::Deserialize)]
 struct ProgrammerFilters {
     active: Option<bool>,
-    page: Option<usize>,
-    per_page: Option<usize>,
 }
 
 #[tokio::main]
 async fn main() {
+    dotenvy::dotenv().ok();
+
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -34,10 +33,22 @@ async fn main() {
         .with(tracing_subscriber::fmt::layer().json())
         .init();
 
+    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect(&database_url)
+        .await
+        .expect("failed to connect to PostgreSQL");
+
+    sqlx::migrate!()
+        .run(&pool)
+        .await
+        .expect("database migrations failed");
+
+    tracing::info!("database connection verified");
+
     let request_id_header = HeaderName::from_static("x-request-id");
-    let state = AppState {
-        programmers: Arc::new(Mutex::new(Vec::new())),
-    };
+    let state = AppState { pool: pool.clone() };
 
     let app = Router::new()
         .route("/health", get(health))
@@ -46,6 +57,7 @@ async fn main() {
         .route("/programmers/{id}", get(get_programmer))
         .route("/programmers/{id}", patch(update_programmer))
         .route("/programmers/{id}", delete(deactivate_programmer))
+        .route("/programmers/{id}", put(replace_programmer))
         .with_state(state)
         .layer(SetRequestIdLayer::new(request_id_header.clone(), MakeRequestUuid))
         .layer(PropagateRequestIdLayer::new(request_id_header.clone()))
@@ -82,10 +94,22 @@ async fn hello(Path(name): Path<String>) -> Json<GreetingResponse> {
 async fn list_programmers(
     State(state): State<AppState>,
     Query(filters): Query<ProgrammerFilters>,
-) -> Json<Vec<Programmer>> {
-    let page = filters.page.unwrap_or(1).max(1);
-    let per_page = filters.per_page.unwrap_or(10).clamp(1, 100);
-    let programmers = state.programmers.lock().unwrap();
+) -> Result<Json<Vec<Programmer>>, (StatusCode, Json<ErrorResponse>)> {
+    let programmers = sqlx::query_as::<_, Programmer>(
+        "SELECT id, name, email, active FROM programmers ORDER BY id",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|error| {
+        tracing::error!(%error, "failed to list programmers");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: "failed to list programmers",
+            }),
+        )
+    })?;
+
     let filtered: Vec<Programmer> = programmers
         .iter()
         .filter(|programmer| {
@@ -98,26 +122,36 @@ async fn list_programmers(
         .collect();
 
     tracing::info!(count = filtered.len(), active = ?filters.active, "programmers listed");
-    Json(filtered)
+    Ok(Json(filtered))
 }
 
 async fn get_programmer(
     State(state): State<AppState>,
-    Path(id): Path<u64>,
+    Path(id): Path<i64>,
 ) -> Result<Json<Programmer>, (StatusCode, Json<ErrorResponse>)> {
-    let programmers = state.programmers.lock().unwrap();
-
-    match programmers.iter().find(|programmer| programmer.id == id) {
-        Some(programmer) => {
+    match sqlx::query_as::<_, Programmer>(
+        "SELECT id, name, email, active FROM programmers WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&state.pool)
+    .await
+    {
+        Ok(Some(programmer)) => {
             tracing::info!(programmer_id = id, "programmer retrieved");
-            Ok(Json(programmer.clone()))
+            Ok(Json(programmer))
         }
-        None => {
-            tracing::warn!(programmer_id = id, "programmer not found");
+        Ok(None) => Err((
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: "programmer not found",
+            }),
+        )),
+        Err(error) => {
+            tracing::error!(%error, "failed to retrieve programmer");
             Err((
-                StatusCode::NOT_FOUND,
+                StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ErrorResponse {
-                    error: "programmer not found",
+                    error: "failed to retrieve programmer",
                 }),
             ))
         }
@@ -126,15 +160,24 @@ async fn get_programmer(
 
 async fn update_programmer(
     State(state): State<AppState>,
-    Path(id): Path<u64>,
+    Path(id): Path<i64>,
     Json(input): Json<UpdateProgrammer>,
 ) -> Result<Json<Programmer>, (StatusCode, Json<ErrorResponse>)> {
-    let mut programmers = state.programmers.lock().unwrap();
-    let Some(programmer) = programmers
-        .iter_mut()
-        .find(|programmer| programmer.id == id)
-    else {
-        tracing::warn!(programmer_id = id, "programmer update target not found");
+    let existing = sqlx::query_as::<_, Programmer>(
+        "SELECT id, name, email, active FROM programmers WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: "failed to retrieve programmer",
+            }),
+        )
+    })?;
+    let Some(existing) = existing else {
         return Err((
             StatusCode::NOT_FOUND,
             Json(ErrorResponse {
@@ -143,58 +186,73 @@ async fn update_programmer(
         ));
     };
 
-    if let Some(name) = input.name {
-        let name = name.trim().to_owned();
-        if name.is_empty() {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: "name must not be empty",
-                }),
-            ));
+    let name = match input.name {
+        Some(value) => {
+            let value = value.trim().to_owned();
+            if value.is_empty() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorResponse {
+                        error: "name must not be empty",
+                    }),
+                ));
+            }
+            value
         }
-        programmer.name = name;
-    }
+        None => existing.name,
+    };
+    let email = match input.email {
+        Some(value) => {
+            let value = value.trim().to_owned();
+            if !value.contains('@') {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorResponse {
+                        error: "email must contain @",
+                    }),
+                ));
+            }
+            value
+        }
+        None => existing.email,
+    };
 
-    if let Some(email) = input.email {
-        let email = email.trim().to_owned();
-        if !email.contains('@') {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: "email must contain @",
-                }),
-            ));
-        }
-        programmer.email = email;
-    }
+    let programmer = sqlx::query_as::<_, Programmer>(
+        "UPDATE programmers SET name = $1, email = $2 WHERE id = $3 RETURNING id, name, email, active",
+    ).bind(name).bind(email).bind(id).fetch_one(&state.pool).await.map_err(|error| {
+        tracing::error!(%error, "failed to update programmer");
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { error: "failed to update programmer" }))
+    })?;
 
     tracing::info!(programmer_id = id, "programmer updated");
-    Ok(Json(programmer.clone()))
+    Ok(Json(programmer))
 }
 
 async fn deactivate_programmer(
     State(state): State<AppState>,
-    Path(id): Path<u64>,
+    Path(id): Path<i64>,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
-    let mut programmers = state.programmers.lock().unwrap();
-    let Some(programmer) = programmers
-        .iter_mut()
-        .find(|programmer| programmer.id == id)
-    else {
-        tracing::warn!(
-            programmer_id = id,
-            "programmer deactivation target not found"
-        );
+    let result = sqlx::query("UPDATE programmers SET active = false WHERE id = $1")
+        .bind(id)
+        .execute(&state.pool)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "failed to deactivate programmer");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: "failed to deactivate programmer",
+                }),
+            )
+        })?;
+    if result.rows_affected() == 0 {
         return Err((
             StatusCode::NOT_FOUND,
             Json(ErrorResponse {
                 error: "programmer not found",
             }),
         ));
-    };
-
-    programmer.active = false;
+    }
     tracing::info!(programmer_id = id, "programmer deactivated");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -205,9 +263,15 @@ async fn create_programmer(
 ) -> Result<(StatusCode, Json<Programmer>), (StatusCode, Json<ErrorResponse>)> {
     let name = input.name.trim().to_owned();
     let email = input.email.trim().to_owned();
-
+    if name.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "name must not be empty",
+            }),
+        ));
+    }
     if !email.contains('@') {
-        tracing::warn!(email = %email, "rejected programmer with invalid email");
         return Err((
             StatusCode::BAD_REQUEST,
             Json(ErrorResponse {
@@ -216,31 +280,65 @@ async fn create_programmer(
         ));
     }
 
-    let mut programmers = state.programmers.lock().unwrap();
-    let id = programmers.len() as u64 + 1;
-    let programmer = Programmer {
-        id,
-        name,
-        email,
-        active: true,
-    };
-    tracing::info!(programmer_id = id, "programmer created");
-    programmers.push(programmer.clone());
+    let programmer = sqlx::query_as::<_, Programmer>(
+        "INSERT INTO programmers (name, email, active) VALUES ($1, $2, true) RETURNING id, name, email, active",
+    ).bind(name).bind(email).fetch_one(&state.pool).await.map_err(|error| {
+        tracing::error!(%error, "failed to create programmer");
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { error: "failed to create programmer" }))
+    })?;
+
+    tracing::info!(programmer_id = programmer.id, "programmer created");
     Ok((StatusCode::CREATED, Json(programmer)))
 }
+
+async fn replace_programmer(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(input): Json<CreateProgrammer>,
+) -> Result<Json<Programmer>, (StatusCode, Json<ErrorResponse>)> {
+    let name = input.name.trim().to_owned();
+    let email = input.email.trim().to_owned();
+    if name.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "name must not be empty",
+            }),
+        ));
+    }
+    if !email.contains('@') {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "email must contain @",
+            }),
+        ));
+    }
+
+    let programmer = sqlx::query_as::<_, Programmer>(
+        "UPDATE programmers SET name = $1, email = $2, active = true WHERE id = $3 RETURNING id, name, email, active",
+    ).bind(name).bind(email).bind(id).fetch_optional(&state.pool).await.map_err(|error| {
+        tracing::error!(%error, "failed to replace programmer");
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { error: "failed to replace programmer" }))
+    })?;
+    let Some(programmer) = programmer else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: "programmer not found",
+            }),
+        ));
+    };
+
+    tracing::info!(programmer_id = id, "programmer replaced");
+    Ok(Json(programmer))
+}
+
 #[derive(serde::Deserialize)]
 struct CreateProgrammer {
     name: String,
     email: String,
 }
-#[derive(serde::Serialize)]
-struct PaginatedResponse<T> {
-    items: Vec<T>,
-    page: usize,
-    per_page: usize,
-    total: usize,
-}
-
 #[derive(serde::Deserialize)]
 struct UpdateProgrammer {
     name: Option<String>,
@@ -260,11 +358,11 @@ struct ErrorResponse {
 }
 #[derive(Clone)]
 struct AppState {
-    programmers: Arc<Mutex<Vec<Programmer>>>,
+    pool: sqlx::PgPool,
 }
-#[derive(Clone, serde::Serialize)]
+#[derive(serde::Serialize, sqlx::FromRow, Clone)]
 struct Programmer {
-    id: u64,
+    id: i64,
     name: String,
     email: String,
     active: bool,

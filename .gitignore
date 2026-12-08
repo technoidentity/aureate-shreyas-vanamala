@@ -3,3 +3,4 @@ target/
 
 # Locally compiled executable created outside Cargo
 /main
+**/target/
